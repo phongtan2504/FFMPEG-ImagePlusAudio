@@ -4,131 +4,170 @@ on:
   workflow_dispatch:
     inputs:
       audio_url:
-        description: 'Link tải file audio (nếu file lớn hơn 25MB)'
+        description: "Direct-download audio URL (leave blank to use local audio)"
         required: false
-        default: ''
+        type: string
       resolution:
-        description: 'Chọn độ phân giải video'
+        description: "Video resolution"
         required: true
-        default: '720p'
         type: choice
+        default: 720p
         options:
-          - '360p'
-          - '480p'
-          - '720p'
-          - '1080p'
+          - 360p
+          - 480p
+          - 720p
+          - 1080p
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-image-video-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   create-video:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
-      - name: Lấy mã nguồn Repo
+      - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Cài đặt ffmpeg và curl
+      - name: Install FFmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg curl file
+          sudo apt-get install -y ffmpeg curl
 
-      - name: Tải file audio từ Link ngoài (nếu có)
+      - name: Select latest image and download audio
         env:
-          AUDIO_URL: ${{ github.event.inputs.audio_url }}
+          AUDIO_URL: ${{ inputs.audio_url }}
+          ALLOW_LOCAL: "true"
         run: |
           set -euo pipefail
-          CLEAN_URL="$(printf '%s' "$AUDIO_URL" | xargs)"
-          if [ -n "$CLEAN_URL" ]; then
-            echo "Bắt đầu tải audio từ URL đã cung cấp."
-            # -f: lỗi nếu HTTP 4xx/5xx; -L: theo redirect; retry lỗi mạng/5xx.
-            # Không in URL có thể chứa token riêng tư vào log.
-            if ! curl --fail --location --show-error \
-              --retry 3 --retry-delay 2 --retry-all-errors \
-              --connect-timeout 30 --max-time 14400 \
-              --output audio_downloaded.mp3 "$CLEAN_URL"; then
-              echo "::error::Tải audio thất bại. Kiểm tra link có cho phép tải trực tiếp và không yêu cầu đăng nhập."
-              exit 1
-            fi
+          python3 - <<'PYCODE'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
 
-            if [ ! -s audio_downloaded.mp3 ]; then
-              echo "::error::Server trả về file audio rỗng."
-              exit 1
-            fi
+          root = pathlib.Path(".")
+          def newest(exts):
+              paths = [p for p in root.iterdir()
+                       if p.is_file() and p.suffix.lower() in exts]
+              if not paths:
+                  return None
+              def key(p):
+                  timestamp = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", p.name],
+                      text=True).strip()
+                  return (int(timestamp or 0), p.name)
+              return max(paths, key=key)
 
-            echo "Dung lượng file tải về:"
-            stat -c '%s bytes' audio_downloaded.mp3
-            echo "Loại file:"
-            file audio_downloaded.mp3
-
-            # Xác nhận đây là media mà ffprobe đọc được, không phải trang HTML hoặc
-            # một file lỗi/đứt đoạn được server trả về với mã HTTP 200.
-            if ! DURATION="$(ffprobe -v error -show_entries format=duration \
-              -of default=noprint_wrappers=1:nokey=1 audio_downloaded.mp3)" || \
-              [ -z "$DURATION" ]; then
-              echo "::error::File tải về không phải audio hợp lệ hoặc bị hỏng. Kiểm tra lại link tải trực tiếp."
-              exit 1
-            fi
-
-            if ! awk -v d="$DURATION" 'BEGIN { exit !(d > 1) }'; then
-              echo "::error::Audio tải về chỉ dài ${DURATION} giây; dừng để tránh tạo video lỗi."
-              exit 1
-            fi
-
-            echo "Thời lượng audio đã xác minh: ${DURATION} giây"
-          else
-            echo "Không nhập URL; sẽ dùng audio có sẵn trong repository."
+          image = newest({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
+          if image is None:
+              raise SystemExit("No image found in repository root.")
+          shutil.copyfile(image, "input-image")
+          print("Selected image:", image.name)
+          if not os.environ.get("AUDIO_URL", "").strip():
+              if os.environ.get("ALLOW_LOCAL") != "true":
+                  raise SystemExit("Audio URL is required.")
+              audio = newest({".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"})
+              if audio is None:
+                  raise SystemExit("No audio found in repository root.")
+              shutil.copyfile(audio, "input-audio")
+              print("Selected local audio:", audio.name)
+          PYCODE
+          if [[ -n "${AUDIO_URL//[[:space:]]/}" ]]; then
+            curl --fail --location --silent --show-error               --retry 4 --retry-all-errors --connect-timeout 30               --max-time 14400 -o input-audio -- "$AUDIO_URL"
           fi
+          test -s input-audio
+          test -s input-image
 
-      - name: Tự động tìm file và Tối ưu độ phân giải
-        id: prep
+      - name: Validate audio and encode once
         run: |
           set -euo pipefail
-          # 1. Tìm file ảnh
-          IMAGE=$(find . -maxdepth 1 -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" \) | head -n 1)
+          ffprobe -v error -select_streams a:0 -show_entries stream=codec_name             -of default=noprint_wrappers=1:nokey=1 input-audio | grep -q .
+          # Encoding decodes the entire audio; fail on decode errors.
+          ffmpeg -hide_banner -v error -xerror -y -i input-audio             -map 0:a:0 -vn -c:a aac -b:a 192k audio.m4a
+          ffprobe -v error -select_streams a:0             -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1             audio.m4a > audio-duration.txt
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import math
+          import subprocess
+          actual = float(Path("audio-duration.txt").read_text().strip())
+          if not math.isfinite(actual) or actual <= 1:
+              raise SystemExit("Audio is too short or invalid.")
+          raw = subprocess.check_output(
+              ["ffprobe", "-v", "error", "-select_streams", "a:0",
+               "-show_entries", "stream=duration",
+               "-of", "default=noprint_wrappers=1:nokey=1", "input-audio"], text=True).strip()
+          try:
+              source = float(raw)
+          except ValueError:
+              source = None
+          if source is not None and math.isfinite(source) and abs(source - actual) > 2.0:
+              raise SystemExit(f"Source audio duration {source:.3f}s differs from encoded audio {actual:.3f}s by more than 2 seconds.")
+          print(f"Encoded audio duration: {actual:.3f}s")
+          PYCODE
 
-          # 2. Tìm file audio
-          if [ -f "audio_downloaded.mp3" ]; then
-            AUDIO="audio_downloaded.mp3"
-          else
-            AUDIO=$(find . -maxdepth 1 -type f \( -iname "*.mp3" -o -iname "*.wav" -o -iname "*.m4a" -o -iname "*.aac" \) | head -n 1)
-          fi
-
-          if [ -z "$IMAGE" ] || [ -z "$AUDIO" ]; then
-            echo "::error::Không tìm thấy file ảnh và/hoặc audio!"
-            exit 1
-          fi
-
-          # 3. Ép chiều cao theo lựa chọn, đồng thời làm tròn chiều rộng về số chẵn.
-          RES="${{ github.event.inputs.resolution }}"
-          if [ "$RES" == "360p" ]; then
-            SCALE="scale='trunc(360*a/2)*2':360"
-          elif [ "$RES" == "480p" ]; then
-            SCALE="scale='trunc(480*a/2)*2':480"
-          elif [ "$RES" == "720p" ]; then
-            SCALE="scale='trunc(720*a/2)*2':720"
-          elif [ "$RES" == "1080p" ]; then
-            SCALE="scale='trunc(1080*a/2)*2':1080"
-          else
-            echo "::error::Độ phân giải không hợp lệ: $RES"
-            exit 1
-          fi
-
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          echo "AUDIO=$AUDIO" >> "$GITHUB_ENV"
-          echo "SCALE=$SCALE" >> "$GITHUB_ENV"
-          echo "Audio dùng để ghép: $AUDIO"
-          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$AUDIO"
-
-      - name: Ghép thành video
+      - name: Render only 30 seconds of static image at 24 FPS
+        env:
+          RESOLUTION: ${{ inputs.resolution }}
         run: |
           set -euo pipefail
-          ffmpeg -hide_banner -y -loop 1 -i "$IMAGE" -i "$AUDIO" \
-            -c:v libx264 -tune stillimage -c:a aac -b:a 192k \
-            -vf "$SCALE" -pix_fmt yuv420p -shortest output_video.mp4
-          test -s output_video.mp4
-          echo "Thời lượng video đầu ra:"
-          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 output_video.mp4
+          case "$RESOLUTION" in
+            360p) WIDTH=640; HEIGHT=360 ;;
+            480p) WIDTH=854; HEIGHT=480 ;;
+            720p) WIDTH=1280; HEIGHT=720 ;;
+            1080p) WIDTH=1920; HEIGHT=1080 ;;
+            *) echo "::error::Unsupported resolution"; exit 1 ;;
+          esac
+          # Select the first frame, including when the source image is animated.
+          ffmpeg -hide_banner -v error -xerror -y -i input-image             -map 0:v:0 -frames:v 1 -threads 1 normalized.png
+          ffmpeg -hide_banner -v error -xerror -y             -loop 1 -framerate 24 -i normalized.png             -vf "scale=$WIDTH:$HEIGHT:force_original_aspect_ratio=decrease,pad=$WIDTH:$HEIGHT:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p"             -t 30 -an -c:v libx264 -preset veryfast -crf 23             -g 240 -keyint_min 240 -sc_threshold 0 -bf 0             -movflags +faststart video-sample.mp4
 
-      - name: Tải video thành phẩm về máy
+      - name: Loop pre-encoded video and mux without encoding
+        run: |
+          set -euo pipefail
+          ffmpeg -hide_banner -v error -xerror -y             -stream_loop -1 -i video-sample.mp4 -i audio.m4a             -map 0:v:0 -map 1:a:0 -c copy -shortest             -movflags +faststart "output_video.mp4"
+
+      - name: Verify complete audio and matching video duration
+        run: |
+          set -euo pipefail
+          for source in audio.m4a "output_video.mp4"; do
+            ffprobe -v error -count_packets               -show_entries stream=codec_type,codec_name,duration,nb_read_packets,avg_frame_rate,width,height               -of json "$source" > "$source.json"
+          done
+          python3 - <<'PYCODE'
+          import json
+          from pathlib import Path
+
+          def streams(name):
+              return json.loads(Path(name + ".json").read_text())["streams"]
+          original = next(s for s in streams("audio.m4a") if s["codec_type"] == "audio")
+          output = streams("output_video.mp4")
+          audio = next(s for s in output if s["codec_type"] == "audio")
+          video = next(s for s in output if s["codec_type"] == "video")
+          if int(audio["nb_read_packets"]) != int(original["nb_read_packets"]):
+              raise SystemExit("Audio packet count differs from prepared audio.")
+          if abs(float(audio["duration"]) - float(original["duration"])) > 0.05:
+              raise SystemExit("Audio duration changed during muxing.")
+          if abs(float(video["duration"]) - float(audio["duration"])) > 0.15:
+              raise SystemExit("Video and audio duration mismatch.")
+          if video["avg_frame_rate"] != "24/1":
+              raise SystemExit("Unexpected video frame rate.")
+          print("Audio packet count verified; video and audio durations match.")
+          PYCODE
+          mv "output_video.mp4.json" output-info.json
+
+      - name: Upload final MP4
         uses: actions/upload-artifact@v4
         with:
           name: video-thanh-pham
-          path: output_video.mp4
+          path: |
+            output_video.mp4
+            output-info.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
